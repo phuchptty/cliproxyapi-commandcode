@@ -1,0 +1,14 @@
+config-version: 8
+server:
+  host: 0.0.0.0
+  port: 8317
+management:
+  allow-remote: true
+oauth:
+  auth-dir: /data/auth
+plugins:
+  enabled: true
+  dir: /CLIProxyAPI/plugins
+  configs:
+    commandcode:
+      enabled: true

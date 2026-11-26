@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+auth.json
+commandcode-*.json
+/plugins/
+/dist/
+__pycache__/

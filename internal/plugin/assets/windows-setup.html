@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Connect CommandCode</title>
+<style>
+body{font:17px/1.6 system-ui,sans-serif;color:#25231f;background:#f7f5f0;margin:0;padding:24px}
+main{max-width:760px;margin:5vh auto;background:#fff;padding:28px;border:1px solid #dedbd4;border-radius:14px}
+button{font:inherit;font-weight:600;color:white;background:#26473f;padding:8px 14px;border:0;border-radius:8px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+code{background:#f2efe8;padding:3px 6px;border-radius:4px}
+textarea{box-sizing:border-box;width:100%;min-height:18rem;padding:12px;resize:vertical;font:14px/1.5 monospace;color:inherit;background:#faf9f6;border:1px solid #dedbd4;border-radius:8px}
+label{display:block;font-weight:600;margin-bottom:6px}
+</style>
+<main>
+<h1>Connect CommandCode</h1>
+<ol>
+<li>Open a <strong>PowerShell</strong> tab in Windows Terminal. Review the script below, then click <strong>Copy PowerShell command</strong>.</li>
+<li>Paste the one-line command into PowerShell with <strong>Ctrl+Shift+V</strong> and press <strong>Enter</strong>. It checks that the fetched script matches the version shown below before running it.</li>
+<li>Sign in to CommandCode in the browser. Return to PowerShell and copy the full encrypted URL printed by the script.</li>
+<li>Return to the same CommandCode sign-in dialog in CPA. Paste the URL into the <strong>Callback URL</strong> field in step 2 and click the button beside it.</li>
+</ol>
+<button id="copy-launcher" disabled>Copy PowerShell command</button>
+<p><label for="launcher">PowerShell command</label>
+<input id="launcher" readonly style="width:100%;font:14px monospace"></p>
+<label for="script">PowerShell script</label>
+<textarea id="script" readonly spellcheck="false" wrap="off"></textarea>
+<p id="status" role="status">Loading the script...</p>
+</main>
+<script>
+const ticket = location.hash.slice(1);
+history.replaceState(null, '', location.pathname);
+const script = document.getElementById('script');
+const launcher = document.getElementById('launcher');
+const copyLauncher = document.getElementById('copy-launcher');
+const status = document.getElementById('status');
+
+async function loadScript() {
+  if (!/^[A-Za-z0-9_-]+$/.test(ticket)) {
+    status.textContent = 'Start a new CommandCode sign-in in CPA and open its setup link.';
+    return;
+  }
+  try {
+    const helperURL = new URL(location.pathname + '/helper.ps1', location.origin);
+    const response = await fetch(helperURL, { redirect: 'error' });
+    if (!response.ok) throw new Error();
+    const source = (await response.text()).replace(/\r/g, '').trim();
+    script.value = source.replace('__CMDC_TICKET__', ticket);
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source));
+    const hash = btoa(String.fromCharCode(...new Uint8Array(digest)));
+    const uri = helperURL.href.replace(/'/g, "''");
+    launcher.value = `& { $ErrorActionPreference='Stop'; $source=[string](Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 20 -Uri '${uri}').Content; $source=($source -replace '\\r').Trim(); $sha=[Security.Cryptography.SHA256]::Create(); try { $hash=[Convert]::ToBase64String($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source))) } finally { $sha.Dispose() }; if($hash -cne '${hash}'){ throw 'The helper changed. Open a fresh setup link from CPA.' }; & ([scriptblock]::Create($source.Replace('__CMDC_TICKET__','${ticket}'))) }`;
+    copyLauncher.disabled = false;
+    status.textContent = 'The command contains a private login ticket that expires five minutes after sign-in starts.';
+  } catch {
+    status.textContent = 'Could not load the script. Open the setup link again from CPA.';
+  }
+}
+copyLauncher.onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(launcher.value);
+    status.textContent = 'Command copied. Paste it into PowerShell and press Enter.';
+  } catch {
+    launcher.select();
+    status.textContent = 'Press Ctrl+C to copy the selected command, then paste it into PowerShell.';
+  }
+};
+loadScript();
+</script>

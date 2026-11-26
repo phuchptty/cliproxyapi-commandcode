@@ -1,0 +1,20 @@
+services:
+  cpa:
+    image: eceasy/cli-proxy-api:v8.1.4
+    command: ["./CLIProxyAPI", "-config", "/CLIProxyAPI/config.yaml", "-local-model"]
+    environment:
+      MANAGEMENT_PASSWORD: ${CPA_MANAGEMENT_KEY:?Set CPA_MANAGEMENT_KEY in your shell or .env}
+      CMDC_PUBLIC_URL: ${CMDC_PUBLIC_URL:-http://127.0.0.1:8317}
+    ports:
+      - "127.0.0.1:8317:8317"
+    volumes:
+      - auth:/data/auth
+      - ./compose-config.yaml:/CLIProxyAPI/config.yaml:ro
+      - type: bind
+        source: ./plugins/linux/commandcode.so
+        target: /CLIProxyAPI/plugins/commandcode.so
+        read_only: true
+        bind:
+          create_host_path: false
+volumes:
+  auth:

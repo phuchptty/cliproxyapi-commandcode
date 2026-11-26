@@ -1,0 +1,135 @@
+name: Release CommandCode plugin
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: commandcode-release-main
+  queue: max
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      previous: ${{ steps.version.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Choose release version
+        id: version
+        shell: bash
+        run: |
+          semver='^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$'
+          tag=$(git tag --points-at "$GITHUB_SHA" --sort=-version:refname | awk -v semver="$semver" '$0 ~ semver && !seen++')
+          if [[ -z "$tag" ]]; then
+            latest=$(git tag --sort=-version:refname | awk -v semver="$semver" '$0 ~ semver && !seen++')
+            latest=${latest:-v0.1.0}
+            patch=${latest##*.}
+            tag="${latest%.*}.$((patch + 1))"
+          fi
+          previous=$(git tag --merged "$GITHUB_SHA" --sort=-version:refname | awk -v semver="$semver" -v tag="$tag" '$0 ~ semver && $0 != tag && !seen++')
+          {
+            echo "tag=$tag"
+            echo "previous=$previous"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-22.04, os: linux, arch: amd64, ext: so}
+          - {runner: ubuntu-22.04-arm, os: linux, arch: arm64, ext: so}
+          - {runner: windows-2025, os: windows, arch: amd64, ext: dll}
+          - {runner: macos-15-intel, os: darwin, arch: amd64, ext: dylib}
+          - {runner: macos-15, os: darwin, arch: arm64, ext: dylib}
+    env:
+      CGO_ENABLED: '1'
+      GOOS: ${{ matrix.os }}
+      GOARCH: ${{ matrix.arch }}
+      TAG: ${{ needs.version.outputs.tag }}
+      LIBRARY: commandcode.${{ matrix.ext }}
+      TARGET: ${{ matrix.os }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Test and vet
+        shell: bash
+        run: |
+          go test -race ./...
+          go vet ./...
+      - name: Build and package the C shared library
+        shell: bash
+        run: |
+          mkdir -p "dist/$TARGET"
+          go build -trimpath -buildmode=c-shared -ldflags="-X main.buildVersion=${TAG#v}" \
+            -o "dist/$TARGET/$LIBRARY" ./cmd/commandcode
+          cp CPA-LICENSE "dist/$TARGET/"
+          tar -czf "dist/commandcode-$TAG-$TARGET.tar.gz" -C "dist/$TARGET" "$LIBRARY" CPA-LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: commandcode-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+      PREVIOUS: ${{ needs.version.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: commandcode-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release and changelog
+        shell: bash
+        run: |
+          shopt -s nullglob
+          assets=(dist/commandcode-"$TAG"-*.tar.gz)
+          if (( ${#assets[@]} != 5 )); then
+            echo "Expected five plugin archives." >&2
+            exit 1
+          fi
+          range="$GITHUB_SHA"
+          if [[ -n "$PREVIOUS" ]]; then
+            range="$PREVIOUS..$GITHUB_SHA"
+          fi
+          {
+            printf '# Changelog for %s\n\n' "$TAG"
+            git log --format='- %s (%h)' "$range"
+          } > dist/CHANGELOG.md
+
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == "true" ]]; then
+              gh release upload "$TAG" "${assets[@]}" dist/CHANGELOG.md --clobber
+              gh release edit "$TAG" --draft=false --notes-file dist/CHANGELOG.md
+            fi
+          else
+            gh release create "$TAG" "${assets[@]}" dist/CHANGELOG.md \
+              --target "$GITHUB_SHA" --title "$TAG" --notes-file dist/CHANGELOG.md
+          fi
