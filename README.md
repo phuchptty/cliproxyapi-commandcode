@@ -1,6 +1,6 @@
 # CommandCode login for CLIProxyAPI
 
-This native credential-provider plugin connects CPA v8 to CommandCode Studio's CLI login. CPA stores the issued API key and account details in its configured auth directory. The plugin implements login, credential parsing and the refresh hook. CommandCode issues a key in this flow, so a revoked key requires a new sign-in. Model discovery and inference require a separate executor.
+This native plugin connects CPA v8 to CommandCode Studio's CLI login and runs text completions through the official CommandCode CLI. CPA stores the issued API key and account details in its configured auth directory. A revoked CommandCode key requires a new sign-in.
 
 ## Test with Docker Compose
 
@@ -8,13 +8,13 @@ From this directory run:
 
 ```powershell
 docker buildx build --output type=local,dest=plugins/linux .
-docker compose up -d
+docker compose up -d --build
 .\tests\compose-login.ps1 -Fixture
 ```
 
 Compose reads the management key from the local `.env` file. On a fresh checkout, create it once with `"CPA_MANAGEMENT_KEY=$([guid]::NewGuid().ToString('N'))" | Set-Content .env`, or set `CPA_MANAGEMENT_KEY` in your shell.
 
-The build exports `plugins/linux/commandcode.so` for the Docker engine's Linux architecture. Compose mounts that file read-only into the official CPA v8.1.4 image.
+The build exports `plugins/linux/commandcode.so` for the Docker engine's Linux architecture. Compose mounts it read-only into a CPA v8.1.4 image with Node.js 24 and CommandCode CLI 1.93.3 installed.
 
 Pass `--build-arg PLUGIN_VERSION=0.2.0` to the build to set the plugin version reported by CPA. It defaults to `0.1.0`. After rebuilding the file, run `docker compose up -d --force-recreate cpa` to reload it.
 
@@ -81,10 +81,97 @@ The C ABI bridge follows the [official Go credential-provider example](https://g
 
 CommandCode appears as a quota provider in CPA. With a CPA management key, use a CommandCode credential's `auth_index` from `GET /v8/management/credentials` to query:
 
-- `GET /v8/management/plugins/commandcode/quota?auth_index=<index>` returns the plan, remaining credits, usage cost and request count, and available rolling and organization limits.
+- `GET /v8/management/plugins/commandcode/quota?auth_index=<index>` returns the plan, credits used and remaining for the current billing cycle, usage cost and request count, and available rolling and organization limits. The monthly quota bucket shows the remaining fraction and the billing reset date when CommandCode provides matching period data.
 - `GET /v0/management/plugins/commandcode/account?auth_index=<index>` also returns account identity, organization, and billing dates. If identity succeeds but a billing or usage request fails, this response includes the available sections and an `errors` object.
 
 The plugin uses the selected credential for four read-only requests to CommandCode. The account responses omit the API key.
+
+## Model catalog
+
+The plugin reads the public CommandCode client catalog from `GET /provider/v1/models?view=client` for model metadata. The CLI enforces the selected account's plan and model access at request time.
+
+Use a CPA management key to read `GET /v0/management/plugins/commandcode/models` or force an upstream refresh with `POST /v0/management/plugins/commandcode/models/refresh`. A failed refresh preserves the last successful catalog.
+
+## Text completions
+
+CPA starts one headless CLI session per completion. CommandCode applies the selected account's CLI allowance, including Go. Send plain-text prompts to `/v1/completions`, `/v1/chat/completions`, or `/v1/responses`, with optional streaming. The CLI treats `max_tokens` as a length hint.
+
+Import this cURL request into Postman after signing in. Replace `YOUR_CPA_CLIENT_KEY` with a key from CPA's `api-keys` config. Use `GET /v1/models` with the same key to find the model ID.
+
+```sh
+curl --request POST 'http://127.0.0.1:8317/v1/completions' \
+  --header 'Authorization: Bearer YOUR_CPA_CLIENT_KEY' \
+  --header 'Content-Type: application/json' \
+  --data '{"model":"deepseek/deepseek-v4.1-flash","prompt":"Reply with exactly: hello","stream":false}'
+```
+
+For the Responses API, POST `{"model":"deepseek/deepseek-v4.1-flash","input":"Reply with exactly: hello","stream":true}` to `/v1/responses`.
+
+Run `.\tests\compose-completions.ps1` against local CPA with a signed-in account. It exercises legacy streaming, Responses, and Chat Completions function calls and results. Successful requests consume the account's CLI allowance. Use `CPA_CLIENT_KEY` to override the Compose client key.
+
+For deployments outside Compose, install Node.js 24 on CPA's PATH and run `npm install --prefix <absolute-install-dir> --ignore-scripts command-code@1.93.3`. Set `CMDC_CLI_ROOT` to that directory in CPA's environment. The Linux default is `/opt/commandcode`.
+
+### Client function calls
+
+Both `/v1/responses` and `/v1/chat/completions` support client function tools with JSON responses or streaming. The client executes the function and sends the result with the returned call ID.
+
+For Chat Completions, use `messages` and nest each function definition under `tools[].function`. The response contains `choices[0].message.tool_calls`, or streamed `delta.tool_calls`. In the next request, append the assistant message with its `tool_calls`, then append a message with `role: "tool"`, the matching `tool_call_id`, and the result in `content`. Set `tool_choice` to `"none"` or omit a previously forced choice to let the model answer from the result.
+
+Responses requests accept function tools with auto, none, required, or a named function choice. For a small round-trip test, send a function definition and a matching named tool choice:
+
+```json
+{
+  "model": "deepseek/deepseek-v4.1-flash",
+  "input": "Call get_weather for Hanoi, then report the temperature.",
+  "stream": false,
+  "tools": [{
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {
+      "type": "object",
+      "properties": { "city": { "type": "string" } },
+      "required": ["city"]
+    }
+  }],
+  "tool_choice": { "type": "function", "name": "get_weather" }
+}
+```
+
+Run the function on your client. Send a second POST to /v1/responses with the original user text, the returned function call, and its result. Copy the actual call ID, function name, and arguments from the first response:
+
+```json
+{
+  "model": "deepseek/deepseek-v4.1-flash",
+  "stream": false,
+  "input": [
+    {"type":"message","role":"user","content":"Call get_weather for Hanoi, then report the temperature."},
+    {"type":"function_call","call_id":"COPY_CALL_ID","name":"get_weather","arguments":"{\"city\":\"Hanoi\"}"},
+    {"type":"function_call_output","call_id":"COPY_CALL_ID","output":"{\"temperature_c\":29}"}
+  ]
+}
+```
+
+Each request starts an isolated CLI run. The adapter registers the requested functions and replays the messages and matching results. The API client executes calls in its own workspace. Named and required choices use CLI instructions, and CPA returns HTTP 422 if the model fails to produce a matching call. Send explicit history for continuation. Hosted tools, namespace tools, custom tools, and previous_response_id continuation are outside this integration.
+
+### Codex CLI
+
+Point Codex at CPA's Responses endpoint. Set CPA_CLIENT_KEY in the Codex launch environment to a CPA client key and merge this into the Codex configuration:
+
+```toml
+model = "deepseek/deepseek-v4.1-flash"
+model_provider = "cpa_commandcode"
+
+[model_providers.cpa_commandcode]
+name = "CommandCode via CPA"
+base_url = "http://127.0.0.1:8317/v1"
+env_key = "CPA_CLIENT_KEY"
+wire_api = "responses"
+supports_websockets = false
+```
+
+This path targets Codex requests with text history and client function tools. CommandCode handles the inference; Codex still owns the workspace, tool execution, and approval policy.
+
+On Windows, run `.\tests\codex-harness.ps1` with Codex CLI on PATH and a signed-in CPA account, or supply the executable with `-Codex`. The smoke test uses a disposable Git repository, runs Codex with a workspace-write sandbox, and verifies the edit and actual test output. The run uses the account's CLI allowance.
 
 ## Releases
 

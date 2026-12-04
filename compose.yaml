@@ -1,6 +1,9 @@
 services:
   cpa:
-    image: eceasy/cli-proxy-api:v8.1.4
+    image: cpa-commandcode:local
+    build:
+      context: .
+      target: cpa-with-cli
     command: ["./CLIProxyAPI", "-config", "/CLIProxyAPI/config.yaml", "-local-model"]
     environment:
       MANAGEMENT_PASSWORD: ${CPA_MANAGEMENT_KEY:?Set CPA_MANAGEMENT_KEY in your shell or .env}

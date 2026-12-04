@@ -24,15 +24,18 @@ type Plugin struct {
 	mu           sync.Mutex
 	sessions     map[string]*session
 	sharedServer *http.Server
+	catalog      modelCatalog
+	cliSlots     chan struct{}
 }
 
 func New(version string, hostCall HostCall) *Plugin {
-	return &Plugin{version: version, hostCall: hostCall, sessions: make(map[string]*session)}
+	return &Plugin{version: version, hostCall: hostCall, sessions: make(map[string]*session), cliSlots: make(chan struct{}, 4)}
 }
 
 func (p *Plugin) Call(method string, raw []byte) (any, error) {
 	var req struct {
 		State, FileName, AuthID, Path string
+		Method, AuthProvider          string
 		RawJSON, StorageJSON          []byte
 		Host                          struct{ AuthDir string }
 		Metadata                      object
@@ -47,22 +50,51 @@ func (p *Plugin) Call(method string, raw []byte) (any, error) {
 	}
 	switch method {
 	case "plugin.register", "plugin.reconfigure":
-		return object{"schema_version": 1, "metadata": object{"Name": "CommandCode", "Version": p.version, "Author": "cpa-cmdc contributors", "GitHubRepository": "cpa-cmdc (local project)"}, "capabilities": object{"auth_provider": true, "management_api": true, "quota_provider": true}}, nil
+		return object{
+			"schema_version": 1,
+			"metadata":       object{"Name": "CommandCode", "Version": p.version, "Author": "cpa-cmdc contributors", "GitHubRepository": "phuchptty/cliproxyapi-commandcode"},
+			"capabilities": object{
+				"auth_provider": true, "management_api": true, "quota_provider": true, "model_provider": true,
+				"executor": true, "executor_model_scope": "oauth",
+				"executor_input_formats":  []string{chatFormat},
+				"executor_output_formats": []string{chatFormat},
+			},
+		}, nil
 	case "plugin.shutdown":
 		p.Close()
 		return object{}, nil
 	case "management.register":
 		return object{
 			"Resources": []object{{"Path": "/setup"}, {"Path": "/setup/helper.ps1"}},
-			"Routes":    []object{{"Method": http.MethodGet, "Path": accountPath}},
+			"Routes": []object{
+				{"Method": http.MethodGet, "Path": accountPath},
+				{"Method": http.MethodGet, "Path": catalogPath},
+				{"Method": http.MethodPost, "Path": catalogPath + "/refresh"},
+			},
 		}, nil
 	case "management.handle":
 		if req.Path == accountPath {
 			return p.accountDetails(req.HostCallbackID, req.Query.Get("auth_index")), nil
 		}
+		if req.Path == catalogPath || req.Path == catalogPath+"/refresh" {
+			return p.catalogDetails(req.HostCallbackID, req.Method == http.MethodPost), nil
+		}
 		return helperResource(req.Path), nil
-	case "auth.identifier", "quota.identifier":
+	case "model.static", "model.for_auth":
+		if method == "model.for_auth" && !strings.EqualFold(req.AuthProvider, provider) {
+			return object{}, nil
+		}
+		catalog, err := p.models(req.HostCallbackID, false)
+		if err != nil {
+			return nil, err
+		}
+		return object{"Provider": provider, "Models": catalog.Models}, nil
+	case "auth.identifier", "quota.identifier", "executor.identifier":
 		return object{"identifier": provider}, nil
+	case "executor.execute", "executor.execute_stream":
+		return p.execute(raw, method == "executor.execute_stream")
+	case "executor.count_tokens", "executor.http_request":
+		return nil, &ExecutionError{Code: "not_implemented", Message: "CommandCode does not support this executor operation", HTTPStatus: http.StatusNotImplemented}
 	case "quota.describe":
 		return object{"display_name": "CommandCode", "supported_providers": []string{provider}}, nil
 	case "quota.fetch":

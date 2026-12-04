@@ -58,14 +58,9 @@ var buildVersion = "0.1.0"
 var commandCode *plugin.Plugin
 
 type envelope struct {
-	OK     bool            `json:"ok"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  *envelopeError  `json:"error,omitempty"`
-}
-
-type envelopeError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	OK     bool                   `json:"ok"`
+	Result json.RawMessage        `json:"result,omitempty"`
+	Error  *plugin.ExecutionError `json:"error,omitempty"`
 }
 
 func main() {}
@@ -123,6 +118,12 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t,
 	}
 	result, errHandle := commandCode.Call(C.GoString(method), C.GoBytes(unsafe.Pointer(request), C.int(requestLen)))
 	if errHandle != nil {
+		var executionError *plugin.ExecutionError
+		if errors.As(errHandle, &executionError) {
+			raw, _ := json.Marshal(envelope{Error: executionError})
+			writeResponse(response, raw)
+			return 1
+		}
 		writeResponse(response, errorEnvelope("plugin_error", errHandle.Error()))
 		return 1
 	}
@@ -147,7 +148,7 @@ func cliproxyPluginFree(ptr unsafe.Pointer, len C.size_t) {
 func cliproxyPluginShutdown() { commandCode.Close() }
 
 func errorEnvelope(code, message string) []byte {
-	raw, _ := json.Marshal(envelope{OK: false, Error: &envelopeError{Code: code, Message: message}})
+	raw, _ := json.Marshal(envelope{Error: &plugin.ExecutionError{Code: code, Message: message}})
 	return raw
 }
 

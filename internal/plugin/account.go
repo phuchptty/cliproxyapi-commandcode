@@ -12,6 +12,7 @@ import (
 
 const apiOrigin = "https://api.commandcode.ai"
 const accountPath = "/v0/management/plugins/commandcode/account"
+const creditsPath = "/alpha/billing/credits"
 
 type accountIdentity struct {
 	Success *bool `json:"success,omitempty"`
@@ -41,9 +42,27 @@ type orgLimit struct {
 }
 
 type usageWindow struct {
-	Used    *float64        `json:"used,omitempty"`
-	Cap     *float64        `json:"cap,omitempty"`
-	ResetAt json.RawMessage `json:"resetAt,omitempty"`
+	Used     *float64        `json:"used,omitempty"`
+	Cap      *float64        `json:"cap,omitempty"`
+	Exceeded bool            `json:"exceeded,omitempty"`
+	ResetAt  json.RawMessage `json:"resetAt,omitempty"`
+}
+
+func (w *usageWindow) resetTime() time.Time {
+	var timestamp string
+	if json.Unmarshal(w.ResetAt, &timestamp) == nil {
+		reset, _ := time.Parse(time.RFC3339, timestamp)
+		return reset
+	}
+	var millis int64
+	if json.Unmarshal(w.ResetAt, &millis) == nil && millis > 0 {
+		return time.UnixMilli(millis)
+	}
+	return time.Time{}
+}
+
+func (w *usageWindow) exhausted() bool {
+	return w != nil && (w.Exceeded || (w.Used != nil && w.Cap != nil && *w.Cap > 0 && *w.Used >= *w.Cap))
 }
 
 type accountCredits struct {
@@ -54,6 +73,7 @@ type accountCredits struct {
 		Free      *float64 `json:"freeCredits,omitempty"`
 	} `json:"credits,omitempty"`
 	WindowLimits *struct {
+		Limited  *bool        `json:"limited,omitempty"`
 		FiveHour *usageWindow `json:"fiveHour,omitempty"`
 		Weekly   *usageWindow `json:"weekly,omitempty"`
 	} `json:"windowLimits,omitempty"`
@@ -69,9 +89,11 @@ type accountSubscription struct {
 }
 
 type usageSummary struct {
-	TotalCost   *float64 `json:"totalCost,omitempty"`
-	TotalCount  *int64   `json:"totalCount,omitempty"`
-	PeriodBasis string   `json:"periodBasis,omitempty"`
+	TotalCost           *float64 `json:"totalCost,omitempty"`
+	TotalCount          *int64   `json:"totalCount,omitempty"`
+	TotalMonthlyCredits *float64 `json:"totalMonthlyCredits,omitempty"`
+	PeriodBasis         string   `json:"periodBasis,omitempty"`
+	PeriodStart         string   `json:"periodStart,omitempty"`
 }
 
 type accountUsage struct {
@@ -80,6 +102,33 @@ type accountUsage struct {
 	Subscription *accountSubscription `json:"subscription,omitempty"`
 	Usage        *usageSummary        `json:"usage,omitempty"`
 	Errors       map[string]string    `json:"errors,omitempty"`
+}
+
+func (p *Plugin) getAccountJSON(callbackID, apiKey, path string, query url.Values, dst any) error {
+	endpoint := apiOrigin + path
+	if len(query) != 0 {
+		endpoint += "?" + query.Encode()
+	}
+	var reply struct {
+		StatusCode int
+		Body       []byte
+	}
+	request := object{
+		"host_callback_id": callbackID,
+		"method":           http.MethodGet,
+		"url":              endpoint,
+		"headers":          http.Header{"Authorization": {"Bearer " + apiKey}, "User-Agent": {"cli"}, "Accept": {"application/json"}},
+	}
+	if err := p.hostCall("host.http.do", request, &reply); err != nil {
+		return errors.New("CommandCode request failed")
+	}
+	if reply.StatusCode != http.StatusOK {
+		return fmt.Errorf("CommandCode returned HTTP %d", reply.StatusCode)
+	}
+	if err := json.Unmarshal(reply.Body, dst); err != nil {
+		return errors.New("CommandCode returned an invalid response")
+	}
+	return nil
 }
 
 func (p *Plugin) readAccount(callbackID string, storage []byte) (accountUsage, error) {
@@ -92,35 +141,8 @@ func (p *Plugin) readAccount(callbackID string, storage []byte) (accountUsage, e
 		return usage, errors.New("CPA HTTP callback is unavailable")
 	}
 
-	get := func(path string, query url.Values, dst any) error {
-		endpoint := apiOrigin + path
-		if len(query) != 0 {
-			endpoint += "?" + query.Encode()
-		}
-		var reply struct {
-			StatusCode int
-			Body       []byte
-		}
-		request := object{
-			"host_callback_id": callbackID,
-			"method":           http.MethodGet,
-			"url":              endpoint,
-			"headers":          http.Header{"Authorization": {"Bearer " + c.APIKey}, "User-Agent": {"cli"}, "Accept": {"application/json"}},
-		}
-		if err := p.hostCall("host.http.do", request, &reply); err != nil {
-			return errors.New("CommandCode request failed")
-		}
-		if reply.StatusCode != http.StatusOK {
-			return fmt.Errorf("CommandCode returned HTTP %d", reply.StatusCode)
-		}
-		if err := json.Unmarshal(reply.Body, dst); err != nil {
-			return errors.New("CommandCode returned an invalid response")
-		}
-		return nil
-	}
-
 	var identity *accountIdentity
-	if err := get("/alpha/whoami", url.Values{"limits": {"1"}}, &identity); err != nil {
+	if err := p.getAccountJSON(callbackID, c.APIKey, "/alpha/whoami", url.Values{"limits": {"1"}}, &identity); err != nil {
 		return usage, fmt.Errorf("account identity: %w", err)
 	}
 	if identity == nil || (identity.Success != nil && !*identity.Success) || (identity.User == nil && identity.Org == nil) {
@@ -132,22 +154,62 @@ func (p *Plugin) readAccount(callbackID string, storage []byte) (accountUsage, e
 		query.Set("orgId", identity.Org.ID)
 	}
 	usage.Errors = make(map[string]string)
-	if err := get("/alpha/billing/credits", query, &usage.Credits); err != nil {
+	if err := p.getAccountJSON(callbackID, c.APIKey, creditsPath, query, &usage.Credits); err != nil {
 		usage.Credits = nil
 		usage.Errors["credits"] = err.Error()
 	}
-	if err := get("/alpha/billing/subscriptions", query, &usage.Subscription); err != nil {
+	if err := p.getAccountJSON(callbackID, c.APIKey, "/alpha/billing/subscriptions", query, &usage.Subscription); err != nil {
 		usage.Subscription = nil
 		usage.Errors["subscription"] = err.Error()
 	}
 	if usage.Subscription != nil && usage.Subscription.Data != nil && usage.Subscription.Data.CurrentPeriodStart != "" {
 		query.Set("since", usage.Subscription.Data.CurrentPeriodStart)
 	}
-	if err := get("/alpha/usage/summary", query, &usage.Usage); err != nil {
+	if err := p.getAccountJSON(callbackID, c.APIKey, "/alpha/usage/summary", query, &usage.Usage); err != nil {
 		usage.Usage = nil
 		usage.Errors["usage"] = err.Error()
 	}
 	return usage, nil
+}
+
+func (p *Plugin) withQuotaCooldown(err error, callbackID, apiKey string, clock func() time.Time) error {
+	var detail *ExecutionError
+	if !errors.As(err, &detail) || detail.Code != "rate_limited" || p.hostCall == nil || callbackID == "" {
+		return err
+	}
+	var billing accountCredits
+	if p.getAccountJSON(callbackID, apiKey, creditsPath, nil, &billing) != nil {
+		return err
+	}
+	limits := billing.WindowLimits
+	if limits == nil || (limits.Limited != nil && !*limits.Limited) {
+		return err
+	}
+	// Purchased credits are outside the plan's rolling limits.
+	if c := billing.Credits; c != nil && c.Purchased != nil && *c.Purchased > 0 {
+		return err
+	}
+	now := clock()
+	reset, label := now, ""
+	for _, tier := range []struct {
+		label  string
+		window *usageWindow
+	}{{"5-hour", limits.FiveHour}, {"weekly", limits.Weekly}} {
+		if tier.window.exhausted() {
+			if candidate := tier.window.resetTime(); candidate.After(reset) {
+				reset, label = candidate, tier.label
+			}
+		}
+	}
+	if label == "" {
+		return err
+	}
+	return &ExecutionError{
+		Code:              "credential_quota",
+		Message:           "CommandCode " + label + " account limit reached",
+		HTTPStatus:        http.StatusTooManyRequests,
+		RetryAfterSeconds: int((reset.Sub(now) + time.Second - 1) / time.Second),
+	}
 }
 
 func (p *Plugin) accountDetails(callbackID, authIndex string) object {
@@ -226,12 +288,21 @@ func (p *Plugin) fetchQuota(raw []byte) (object, error) {
 			summary = append(summary, object{"key": "usage_requests", "label": "Requests", "value": *usage.Usage.TotalCount, "format": "number"})
 		}
 	}
+	monthly := usage.monthlyWindow()
+	if monthly != nil {
+		addMoney(&summary, "monthly_credits_used", "Monthly credits used", monthly.Used)
+	}
 	if len(summary) > 0 {
 		result["summary"] = summary
 	}
 	var groups []object
 	if len(buckets) > 0 {
 		groups = append(groups, object{"displayName": "Rolling limits", "buckets": buckets})
+	}
+	var monthlyBuckets []object
+	addLimit(&monthlyBuckets, "Monthly", monthly)
+	if len(monthlyBuckets) > 0 {
+		groups = append(groups, object{"displayName": "Billing cycle", "buckets": monthlyBuckets})
 	}
 	var orgBuckets []object
 	for _, limit := range usage.Account.OrgLimits {
@@ -260,6 +331,35 @@ func (p *Plugin) fetchQuota(raw []byte) (object, error) {
 	return result, nil
 }
 
+func (usage accountUsage) monthlyWindow() *usageWindow {
+	if usage.Subscription == nil || usage.Subscription.Data == nil || usage.Usage == nil {
+		return nil
+	}
+	sub := usage.Subscription.Data
+	summary := usage.Usage
+	if summary.PeriodBasis != "billing-period" || summary.TotalMonthlyCredits == nil || *summary.TotalMonthlyCredits < 0 {
+		return nil
+	}
+	start, err := time.Parse(time.RFC3339, sub.CurrentPeriodStart)
+	reportedStart, reportedErr := time.Parse(time.RFC3339, summary.PeriodStart)
+	if err != nil || reportedErr != nil || !reportedStart.Equal(start) {
+		return nil
+	}
+	window := &usageWindow{Used: summary.TotalMonthlyCredits}
+	end, err := time.Parse(time.RFC3339, sub.CurrentPeriodEnd)
+	if err == nil && end.After(start) {
+		window.ResetAt, _ = json.Marshal(end.UTC().Format(time.RFC3339))
+	}
+	// The provider meters monthly credits separately from free and purchased credits.
+	if usage.Credits != nil && usage.Credits.Credits != nil {
+		if remaining := usage.Credits.Credits.Monthly; remaining != nil && *remaining >= 0 {
+			total := *remaining + *window.Used
+			window.Cap = &total
+		}
+	}
+	return window
+}
+
 func addMoney(summary *[]object, key, label string, amount *float64) {
 	if amount != nil {
 		*summary = append(*summary, object{"key": key, "label": label, "value": *amount, "format": "currency", "currency": "USD"})
@@ -271,12 +371,12 @@ func addLimit(buckets *[]object, label string, window *usageWindow) {
 		return
 	}
 	fraction := max(0, min(1, 1 - *window.Used / *window.Cap))
+	if window.Exceeded {
+		fraction = 0
+	}
 	var resetTime string
-	if json.Unmarshal(window.ResetAt, &resetTime) != nil {
-		var millis int64
-		if json.Unmarshal(window.ResetAt, &millis) == nil && millis > 0 {
-			resetTime = time.UnixMilli(millis).UTC().Format(time.RFC3339)
-		}
+	if reset := window.resetTime(); !reset.IsZero() {
+		resetTime = reset.UTC().Format(time.RFC3339Nano)
 	}
 	*buckets = append(*buckets, object{"window": label, "remainingFraction": fraction, "resetTime": resetTime})
 }
